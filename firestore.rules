@@ -2,42 +2,9 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // ===============================================================
-    // Assumed Data Model
-    // ===============================================================
-    //
-    // Collection: users
-    // Fields: uid, email, role, name
-    //
-    // Collection: students
-    // Fields: uid, name, class, parentId
-    //
-    // Collection: attendance
-    // Fields: studentId, date, status
-    //
-    // Collection: notes
-    // Fields: teacherId, subject, title, content, createdAt
-    //
-    // Collection: fees
-    // Fields: studentId, amount, status
-    //
-    // Collection: assignments
-    // Fields: title, description, dueDate, priority, classId, studentId
-    //
-    // Collection: notices
-    // Fields: title, content, createdAt, createdBy
-    //
-    // Collection: events
-    // Fields: title, description, date, createdAt
-    //
-    // Collection: gallery
-    // Fields: imageUrl, caption, createdAt, uploadedBy
-    //
-    // ===============================================================
-
-    // ===============================================================
     // Helper Functions
     // ===============================================================
-    
+
     function isAuthenticated() {
       return request.auth != null;
     }
@@ -46,18 +13,23 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    function getRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    function userDocExists() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
     function hasRole(role) {
-      return isAuthenticated() && getRole() == role;
+      return isAuthenticated() && userDocExists() && userData().role == role;
     }
 
     function isAdmin() {
       return isAuthenticated() && (
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'ADMIN') ||
-        ((request.auth.token.email == 'greenvalleyschool119@gmail.com' || request.auth.token.email == 'darkn8gaming@gmail.com') && request.auth.token.email_verified == true)
+        request.auth.token.role == 'ADMIN' ||
+        (userDocExists() && userData().role == 'ADMIN')
       );
     }
 
@@ -65,8 +37,46 @@ service cloud.firestore {
     function isStudent() { return hasRole('STUDENT'); }
     function isParent() { return hasRole('PARENT'); }
 
+    function hasValidPortalRole() {
+      return isAdmin() || isTeacher() || isStudent() || isParent();
+    }
+
+    function teacherHasClass(className) {
+      return isTeacher() &&
+        className is string &&
+        className != '' &&
+        userDocExists() && (
+          ('classes' in userData() && className in userData().classes) ||
+          ('assignedClasses' in userData() && ({ 'class': className }) in userData().assignedClasses)
+        );
+    }
+
     function isParentOf(studentId) {
-      return isParent() && get(/databases/$(database)/documents/students/$(studentId)).data.parentId == request.auth.uid;
+      return isParent() &&
+        studentId is string &&
+        studentId != '' && (
+          (userDocExists() && 'childId' in userData() && userData().childId == studentId) ||
+          (exists(/databases/$(database)/documents/users/$(studentId)) &&
+           get(/databases/$(database)/documents/users/$(studentId)).data.get('parentId', '') == request.auth.uid)
+        );
+    }
+
+    function isParentOfClass(className) {
+      return isParent() &&
+        className is string &&
+        className != '' &&
+        userDocExists() &&
+        'childId' in userData() &&
+        userData().childId != '' &&
+        exists(/databases/$(database)/documents/users/$(userData().childId)) &&
+        get(/databases/$(database)/documents/users/$(userData().childId)).data.get('class', '') == className;
+    }
+
+    function isParentOfClassSection(className, sectionName) {
+      return isParentOfClass(className) && (
+        sectionName == '' ||
+        get(/databases/$(database)/documents/users/$(userData().childId)).data.get('section', '') == sectionName
+      );
     }
 
     // ===============================================================
@@ -74,58 +84,127 @@ service cloud.firestore {
     // ===============================================================
 
     match /users/{userId} {
-      allow read: if isAuthenticated();
-      allow create: if (isOwner(userId) && request.resource.data.role in ['STUDENT', 'PARENT']) || isAdmin();
-      allow update: if isAdmin() || (isOwner(userId) && request.resource.data.role == resource.data.role);
+      allow get: if isOwner(userId) ||
+        isAdmin() ||
+        (isTeacher() && resource.data.role == 'STUDENT' && teacherHasClass(resource.data.class)) ||
+        isParentOf(userId);
+
+      allow list: if isAdmin() ||
+        (isTeacher() && resource.data.role == 'STUDENT' && teacherHasClass(resource.data.class)) ||
+        (isParent() && resource.data.role == 'STUDENT' && resource.data.parentId == request.auth.uid);
+
+      allow create: if (
+        isOwner(userId) &&
+        request.resource.data.uid == userId &&
+        request.resource.data.role in ['STUDENT', 'PARENT']
+      ) || isAdmin();
+
+      allow update: if isAdmin() || (
+        isOwner(userId) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.get('parentId', '') == resource.data.get('parentId', '') &&
+        request.resource.data.get('childId', '') == resource.data.get('childId', '') &&
+        request.resource.data.get('assignedClasses', []) == resource.data.get('assignedClasses', []) &&
+        request.resource.data.get('classes', []) == resource.data.get('classes', [])
+      );
+
+      allow delete: if isAdmin() && userId != request.auth.uid;
     }
 
     match /students/{studentId} {
       allow read: if isAdmin() || isTeacher() || isOwner(studentId) || isParentOf(studentId);
-      allow create: if isOwner(studentId) || isAdmin();
-      allow update: if isAdmin() || isOwner(studentId);
-      allow delete: if isAdmin();
+      allow create, update, delete: if isAdmin();
     }
 
     match /attendance/{id} {
-      allow read: if isAdmin() || isTeacher() || isOwner(resource.data.studentId) || isParentOf(resource.data.studentId);
-      allow write: if isAdmin() || isTeacher();
-    }
+      allow read: if isAdmin() ||
+        (isTeacher() && teacherHasClass(resource.data.class)) ||
+        (isStudent() && (
+          resource.data.get('studentId', '') == request.auth.uid ||
+          (resource.data.class == userData().class &&
+           resource.data.get('section', '') in [userData().get('section', ''), 'ALL', ''])
+        )) ||
+        (isParent() && (
+          isParentOf(resource.data.get('studentId', '')) ||
+          isParentOfClassSection(
+            resource.data.class,
+            resource.data.get('section', '') == 'ALL' ? '' : resource.data.get('section', '')
+          )
+        ));
 
-    match /notes/{id} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin() || isTeacher();
-    }
-
-    match /fees/{id} {
-      allow read: if isAdmin() || isOwner(resource.data.studentId) || isParentOf(resource.data.studentId);
-      allow create: if isAdmin();
-      allow update: if isAdmin() || isOwner(resource.data.studentId) || isParentOf(resource.data.studentId);
+      allow create, update: if isAdmin() ||
+        (isTeacher() && teacherHasClass(request.resource.data.class));
       allow delete: if isAdmin();
     }
 
+    match /attendance_logs/{id} {
+      allow read, write: if isAdmin();
+    }
+
+    match /notes/{id} {
+      allow read: if isAdmin() ||
+        (isTeacher() && (resource.data.class == 'General' || teacherHasClass(resource.data.class))) ||
+        (isStudent() && (resource.data.class == 'General' || resource.data.class == userData().class)) ||
+        (isParent() && (resource.data.class == 'General' || isParentOfClass(resource.data.class)));
+
+      allow create, update: if isAdmin() ||
+        (isTeacher() && teacherHasClass(request.resource.data.class));
+      allow delete: if isAdmin() ||
+        (isTeacher() && teacherHasClass(resource.data.class));
+    }
+
+    match /fees/{id} {
+      allow read: if isAdmin() ||
+        (isStudent() && resource.data.studentId == request.auth.uid) ||
+        isParentOf(resource.data.studentId);
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        (isOwner(resource.data.studentId) || isParentOf(resource.data.studentId)) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+      );
+    }
+
     match /assignments/{id} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin() || isTeacher();
+      allow read: if isAdmin() ||
+        (isTeacher() && teacherHasClass(resource.data.class)) ||
+        (isStudent() && (
+          resource.data.get('studentId', '') == request.auth.uid ||
+          resource.data.class == userData().class
+        )) ||
+        (isParent() && (
+          isParentOf(resource.data.get('studentId', '')) ||
+          isParentOfClass(resource.data.class)
+        ));
+
+      allow create, update: if isAdmin() ||
+        (isTeacher() && teacherHasClass(request.resource.data.class));
+      allow delete: if isAdmin() ||
+        (isTeacher() && teacherHasClass(resource.data.class));
     }
 
     match /homework/{id} {
-      allow read: if isAuthenticated();
-      allow create: if isTeacher();
-      allow update, delete: if isTeacher() || isAdmin();
+      allow read: if isAdmin() ||
+        (isTeacher() && teacherHasClass(resource.data.class)) ||
+        (isStudent() && resource.data.class == userData().class) ||
+        (isParent() && isParentOfClass(resource.data.class));
+
+      allow create, update: if isAdmin() || (isTeacher() && teacherHasClass(request.resource.data.class));
+      allow delete: if isAdmin() || (isTeacher() && teacherHasClass(resource.data.class));
     }
 
     match /notices/{id} {
-      allow read: if isAuthenticated();
+      allow read: if hasValidPortalRole();
       allow create, update, delete: if isAdmin();
     }
 
     match /events/{id} {
-      allow read: if isAuthenticated();
+      allow read: if hasValidPortalRole();
       allow create, update, delete: if isAdmin();
     }
 
     match /gallery/{id} {
-      allow read: if isAuthenticated();
+      allow read: if hasValidPortalRole();
       allow create, update, delete: if isAdmin();
     }
   }

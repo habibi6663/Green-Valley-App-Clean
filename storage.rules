@@ -5,16 +5,34 @@ service firebase.storage {
       return request.auth != null;
     }
 
+    function hasFirestoreRole(roles) {
+      return isAuthenticated() &&
+        firestore.exists(/databases/ai-studio-c8dc2c29-2414-4292-a1cd-34df5c87ee38/documents/users/$(request.auth.uid)) &&
+        firestore.get(/databases/ai-studio-c8dc2c29-2414-4292-a1cd-34df5c87ee38/documents/users/$(request.auth.uid)).data.role in roles;
+    }
+
     function isAdmin() {
       return isAuthenticated() && (
-        request.auth.token.email == 'greenvalleyschool119@gmail.com' ||
-        request.auth.token.email == 'darkn8gaming@gmail.com'
+        request.auth.token.role == 'ADMIN' ||
+        hasFirestoreRole(['ADMIN'])
+      );
+    }
+
+    function isStaff() {
+      return isAuthenticated() && (
+        request.auth.token.role in ['ADMIN', 'TEACHER'] ||
+        hasFirestoreRole(['ADMIN', 'TEACHER'])
       );
     }
 
     match /gallery/{allPaths=**} {
       allow read: if isAuthenticated();
       allow write: if isAdmin();
+    }
+
+    match /notes/{allPaths=**} {
+      allow read: if isAuthenticated();
+      allow write: if isStaff();
     }
   }
 }
